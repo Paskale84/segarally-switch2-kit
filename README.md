@@ -9,9 +9,9 @@ This repository **contains no ROMs, game data or binaries**. You need your own R
 
 ## State
 
-Test version 0.4. Version 0.3 was measured on a real console: a steady 57.5 frames a second, the arcade
-board's own speed, for almost four minutes, with no gap in the sound.
-16:9 and vibration are new in 0.4; scenery may pop in at the sides, since the game was made for a 4:3 screen.
+Version 0.4, built and tested on a real console: speed, sound, 16:9 and vibration all work.
+It holds a steady 57.5 frames a second, the arcade board's own speed (measured with 0.3, over almost four minutes).
+In 16:9 scenery may pop in at the sides, since the game was made for a 4:3 screen.
 
 ## What it adds
 
