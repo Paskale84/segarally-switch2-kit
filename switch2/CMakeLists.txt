@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.16)
+project(segarally_vk C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+set(CMAKE_CXX_FLAGS_RELEASE "-O2")
+set(RALLY "" CACHE PATH "sega-rally-recomp source")
+set(NATIVE "" CACHE PATH "code generated from the ROMs")
+option(RALLY_MOCK "desktop test build with stand-in console functions" OFF)
+if(NOT NINTENDO_SWITCH2 AND NOT RALLY_MOCK)
+  message(FATAL_ERROR "Use the Switch 2 toolchain (build.sh does)")
+endif()
+
+set(RUNTIME cpu lockstep model2a_bus model2a_clock model2a_machine model2a_control model2_io model2_eeprom
+  model2a_io model2a_comm comm_board model2_uart model2a_uart tgp m2_tgp_board model2a_video video raster geo
+  model2a_sound model2a_sound_bus snd_cpu model2_scsp model2_scsp_dsp)
+list(TRANSFORM RUNTIME PREPEND "${RALLY}/src/runtime/")
+list(TRANSFORM RUNTIME APPEND ".cpp")
+if(RALLY_MOCK)
+  set(GAME "${MOCK}/game.cpp")
+else()
+  file(GLOB GAME "${NATIVE}/gen/*.cpp")
+  list(APPEND GAME "${NATIVE}/tgp/program.cpp" "${NATIVE}/sound/native-timed/snd_gen.cpp")
+endif()
+add_executable(segarally-vk main.cpp audio.cpp rumble.cpp window.cpp ${MOCK_SOURCE} ${RUNTIME} ${GAME}
+  "${RALLY}/src/app/gpu/model2_frame.cpp"
+  "${RALLY}/src/app/native/vulkan/model2_vulkan.cpp" "${RALLY}/src/app/native/vulkan/vulkan_presenter.cpp")
+target_include_directories(segarally-vk PRIVATE shim "${RALLY}/src" "${RALLY}/src/app")
+target_compile_definitions(segarally-vk PRIVATE RALLY_VERSION="0.4"
+  M2_SRALLY_TGP=1 M2_SRALLY_IO=1 M2_SRALLY_COMM=1 M2_SRALLY_CONTROL=1 M2_SRALLY_VIDEO=1 M2_SRALLY_SCREEN=1
+  M2_SRALLY_UART=1 M2_SRALLY_SOUND=1 M2_INSTRUCTION_BOUNDARY_HOOK=1)
+# same arithmetic and same plain char as on the machines the game code was checked on
+target_compile_options(segarally-vk PRIVATE -fno-fast-math -ffp-contract=off -fsigned-char)
+target_link_libraries(segarally-vk PRIVATE vulkan)
+if(RALLY_MOCK)
+  target_compile_definitions(segarally-vk PRIVATE RALLY_MOCK=1)
+  target_include_directories(segarally-vk PRIVATE "${MOCK}")
+else()
+  nx_generate_nacp(segarally-vk.nacp NAME "Sega Rally Vulkan" AUTHOR "Paskale84" VERSION "0.4")
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../icon.jpg")
+    nx_create_nro(segarally-vk NACP segarally-vk.nacp ICON "${CMAKE_CURRENT_SOURCE_DIR}/../icon.jpg")
+  else()
+    nx_create_nro(segarally-vk NACP segarally-vk.nacp)
+  endif()
+endif()

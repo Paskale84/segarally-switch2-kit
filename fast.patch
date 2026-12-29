@@ -1,0 +1,1212 @@
+diff --git a/src/app/native/vulkan/vulkan_presenter.cpp b/src/app/native/vulkan/vulkan_presenter.cpp
+index 950e0b1..65fc167 100644
+--- a/src/app/native/vulkan/vulkan_presenter.cpp
++++ b/src/app/native/vulkan/vulkan_presenter.cpp
+@@ -140,10 +140,11 @@ struct VulkanPresenter::Impl {
+         }
+         dirty=false;minimum_images=image_count;++stats.swapchain_creations;return true;
+     }
++    std::function<void()> on_encoded;
+     Outcome draw(const rt::Video &video,int scale,bool scanlines,const CrtSettings &settings,bool update_game,bool has_game,const std::function<void(VkCommandBuffer)> &overlay,bool linear_filter,bool integer_scale){
+         if(lost)return Outcome::device_lost;if(failed)return Outcome::error;
+         int width=0,height=0;if(!SDL_GetWindowSizeInPixels(window,&width,&height))throw std::runtime_error(SDL_GetError());
+-        const auto offscreen=[&]{if(update_game&&has_game){renderer.encode(video,video.width(),rt::Video::H,scale,scanlines);renderer.submit();}};
++        const auto offscreen=[&]{if(update_game&&has_game){renderer.encode(video,video.width(),rt::Video::H,scale,scanlines);if(on_encoded)on_encoded();renderer.submit();}};
+         if(width<=0||height<=0||(SDL_GetWindowFlags(window)&(SDL_WINDOW_MINIMIZED|SDL_WINDOW_HIDDEN))){
+             // Remapping can invalidate presentation state without changing the
+             // extent. In particular, a Wayland FIFO frame callback from the old
+@@ -157,6 +158,7 @@ struct VulkanPresenter::Impl {
+         if(acquired==VK_TIMEOUT||acquired==VK_NOT_READY){offscreen();return Outcome::paused;}
+         if(acquired!=VK_SUBOPTIMAL_KHR)check(acquired,"acquire image");else dirty=true;
+         const auto frame=update_game&&has_game?renderer.encode(video,video.width(),rt::Video::H,scale,scanlines):renderer.begin_cached(has_game);
++        if(on_encoded)on_encoded();
+         const auto native_width=frame.native_extent.width?frame.native_extent.width:496u,native_height=frame.native_extent.height?frame.native_extent.height:384u;
+         float scale_factor=std::min(float(extent.width)/native_width,float(extent.height)/native_height);
+         if(integer_scale&&scale_factor>=1)scale_factor=std::floor(scale_factor);
+@@ -227,6 +229,7 @@ VulkanPresenter::Outcome VulkanPresenter::present(const rt::Video &video,int sca
+     catch(const VulkanError &error){impl_->error=error.what();if(error.result==VK_ERROR_DEVICE_LOST){impl_->lost=true;return Outcome::device_lost;}impl_->failed=true;return Outcome::error;}
+     catch(const std::exception &error){impl_->error=error.what();impl_->failed=true;return Outcome::error;}
+ }
++void VulkanPresenter::set_on_encoded(std::function<void()> done){impl_->on_encoded=std::move(done);}
+ void VulkanPresenter::drain(){impl_->renderer.drain();}
+ bool VulkanPresenter::capture(const std::filesystem::path &path){
+     try{
+diff --git a/src/app/native/vulkan/vulkan_presenter.h b/src/app/native/vulkan/vulkan_presenter.h
+index 27ded08..1768461 100644
+--- a/src/app/native/vulkan/vulkan_presenter.h
++++ b/src/app/native/vulkan/vulkan_presenter.h
+@@ -19,6 +19,8 @@ public:
+     VulkanPresenter(const VulkanPresenter &)=delete;
+     VulkanPresenter &operator=(const VulkanPresenter &)=delete;
+     bool init(SDL_Window *,bool require_software=false,bool validation=false);
++    // Called once the game's state is no longer needed for this frame.
++    void set_on_encoded(std::function<void()> done);
+     Outcome present(const rt::Video &,int scale,bool polygon_scanlines,const CrtSettings &,
+                     bool update_game=true,bool has_game=true,
+                     const std::function<void(VkCommandBuffer)> &overlay={},
+diff --git a/src/runtime/cpu.h b/src/runtime/cpu.h
+index d65331e..b1e1860 100644
+--- a/src/runtime/cpu.h
++++ b/src/runtime/cpu.h
+@@ -8,6 +8,7 @@
+ #include <bit>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstring>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -53,6 +54,65 @@ public:
+     uint16_t write_byte_flags(uint32_t a, uint8_t d) { write_byte(a, d); return flags(a); }
+ };
+ 
++// Plain memory (no device on it), by 64 KB page of the first 112 MB: what the
++// board's bus does for these addresses, without its calls. write is null for ROM.
++struct FastPage { uint8_t *read = nullptr, *write = nullptr; };
++constexpr uint32_t kFastPages = 0x700;
++inline constexpr FastPage kNoFastPages[kFastPages]{};
++
++// The core's view of its bus: a plain access while no board event is due
++// (cycles < due), else the bus itself, which first brings the board up to date.
++class BusRef {
++public:
++    BusRef(Bus *b, const uint64_t *cycles, const uint64_t *due, uint64_t *sync) : raw(b), cycles_(cycles), due_(due), sync_(sync) {}
++    BusRef &operator=(Bus *b) { raw = b; return *this; }
++    operator Bus *() const { return raw; }
++    BusRef *operator->() { return this; }
++    void set_pages(const FastPage *pages) { pages_ = pages; }
++
++    uint32_t fetch(uint32_t a) { return load<uint32_t>(a, [&] { return raw->fetch(a); }); }
++    uint8_t read_byte(uint32_t a) { return load<uint8_t>(a, [&] { return raw->read_byte(a); }); }
++    uint16_t read_word(uint32_t a) { return load<uint16_t>(a, [&] { return raw->read_word(a); }); }
++    uint32_t read_dword(uint32_t a) { return load<uint32_t>(a, [&] { return raw->read_dword(a); }); }
++    void write_byte(uint32_t a, uint8_t d) { if (!store(a, d)) raw->write_byte(a, d); }
++    void write_word(uint32_t a, uint16_t d) { if (!store(a, d)) raw->write_word(a, d); }
++    void write_dword(uint32_t a, uint32_t d) { if (!store(a, d)) raw->write_dword(a, d); }
++    SceneryState *scenery() { return raw->scenery(); }
++    uint16_t flags(uint32_t a) { return plain(a, 1) ? 1 : raw->flags(a); } // 1: BURST, as on all plain memory
++    std::pair<uint32_t, uint16_t> read_dword_flags(uint32_t a) { const uint32_t v = read_dword(a); return {v, flags(a)}; }
++    std::pair<uint8_t, uint16_t> read_byte_flags(uint32_t a) { const uint8_t v = read_byte(a); return {v, flags(a)}; }
++    uint16_t write_dword_flags(uint32_t a, uint32_t d) { write_dword(a, d); return flags(a); }
++    uint16_t write_byte_flags(uint32_t a, uint8_t d) { write_byte(a, d); return flags(a); }
++
++    Bus *raw;
++private:
++    const FastPage *plain(uint32_t a, uint32_t width) const {
++        const uint32_t page = a >> 16;
++        if (page >= kFastPages || (a & 0xffff) > 0x10000 - width || *cycles_ >= *due_) return nullptr;
++        const FastPage *p = pages_ + page;
++#ifdef M2_TRACK_DISPATCH
++        if (p->read) *sync_ = *cycles_;
++#endif
++        return p->read ? p : nullptr;
++    }
++    template <typename T, typename F> T load(uint32_t a, F slow) {
++        const FastPage *p = plain(a, sizeof(T));
++        if (!p) [[unlikely]] return slow();
++        T v;
++        std::memcpy(&v, p->read + (a & 0xffff), sizeof v);
++        return v;
++    }
++    template <typename T> bool store(uint32_t a, T d) {
++        const FastPage *p = plain(a, sizeof(T));
++        if (!p || !p->write) [[unlikely]] return false;
++        std::memcpy(p->write + (a & 0xffff), &d, sizeof d);
++        return true;
++    }
++    const FastPage *pages_ = kNoFastPages;
++    const uint64_t *cycles_, *due_;
++    [[maybe_unused]] uint64_t *sync_;
++};
++
+ // Raised where MAME would fatalerror (unimplemented op, bad operand form...).
+ struct Fatal : std::runtime_error {
+     using std::runtime_error::runtime_error;
+@@ -77,7 +137,9 @@ class Cpu {
+ public:
+     static constexpr uint16_t BURST = 0x0001;
+ 
+-    explicit Cpu(Bus *b) : bus(b) {}
++    explicit Cpu(Bus *b) : bus(b, &reference_cycles, &due_cycles, &last_sync) {}
++    Cpu(const Cpu &) = delete;
++    Cpu &operator=(const Cpu &) = delete;
+ 
+     // Pinned-reference deductions, not measured PCB cycles. Time advances
+     // before instruction effects; reset/IAC never rewind this board clock.
+@@ -91,7 +153,7 @@ public:
+     void check_immediate_irqs();                // take an immediate interrupt if one is waiting
+ 
+     // Architectural state (MAME's names, so the transplanted code is unchanged).
+-    Bus *bus;
++    BusRef bus;
+     uint32_t m_r[0x20]{};
+     enum { I960_RCACHE_SIZE = 4 };
+     uint32_t m_rcache[I960_RCACHE_SIZE][0x10]{};
+@@ -131,6 +193,12 @@ public:
+ #endif
+     // Append to preserve offsets consumed by inherited generated fast paths.
+     uint64_t reference_cycles = 0;
++    // While reference_cycles is below due_cycles (and m_PC is still quiet_pc),
++    // no board event or interrupt can come: set by the machine, 0 = always ask.
++    uint64_t due_cycles = 0;
++    uint32_t quiet_pc = 0;
++    uint32_t last_dispatch = 0; // these two: kept only with M2_TRACK_DISPATCH (tests)
++    mutable uint64_t last_sync = 0;
+ };
+ 
+ // Shims for the transplanted MAME code.
+diff --git a/src/runtime/lockstep.h b/src/runtime/lockstep.h
+index 199c1d6..c224b03 100644
+--- a/src/runtime/lockstep.h
++++ b/src/runtime/lockstep.h
+@@ -32,6 +32,13 @@ public:
+     // interrupt was taken (IP changed); the caller re-dispatches on m_IP.
+     bool boundary() {
+ #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
++        if (core_.reference_cycles < core_.due_cycles && count < end_count && core_.m_PC == core_.quiet_pc) [[likely]] {
++#ifdef M2_TRACK_DISPATCH
++            core_.last_dispatch = core_.m_IP;
++            core_.last_sync = core_.reference_cycles;
++#endif
++            return false;
++        }
+         if (boundary_hook_) {
+             if (boundary_yielded_) return true;
+             const BoundaryAction action = boundary_hook_(boundary_context_, count);
+diff --git a/src/runtime/m2_replay_bus.h b/src/runtime/m2_replay_bus.h
+index 9984f87..9b7abe0 100644
+--- a/src/runtime/m2_replay_bus.h
++++ b/src/runtime/m2_replay_bus.h
+@@ -30,6 +30,12 @@ class DeviceModel {
+ public:
+     virtual ~DeviceModel() = default;
+     virtual bool claims(uint32_t addr) const = 0;
++    // What an access here needs first (free-running board): Still, nothing
++    // while no event is due; Clock, the board's time; Serial, the sound board too.
++    enum class Needs { Still, Clock, Serial };
++    virtual Needs needs(uint32_t address) const { (void)address; return Needs::Clock; }
++    // A whole 64 KB page that is plain memory with burst transfers, or null.
++    virtual uint8_t *plain_page(uint32_t base) { (void)base; return nullptr; }
+     enum Check { Strict, Measured };
+     virtual Check read(uint32_t addr, uint32_t mask, uint32_t &value) = 0;
+     virtual void write(uint32_t addr, uint32_t data, uint32_t mask) = 0; // after the trace check
+diff --git a/src/runtime/m2_tgp_board.h b/src/runtime/m2_tgp_board.h
+index 717b5b8..02cd0f0 100644
+--- a/src/runtime/m2_tgp_board.h
++++ b/src/runtime/m2_tgp_board.h
+@@ -94,6 +94,10 @@ class TgpBoardModel : public DeviceModel {
+ public:
+     explicit TgpBoardModel(TgpBoard &b) : b_(b) {}
+     bool claims(uint32_t a) const override;
++    Needs needs(uint32_t) const override { return Needs::Still; }
++    uint8_t *plain_page(uint32_t base) override {
++        return base >= 0x00900000 && base < 0x00980000 ? reinterpret_cast<uint8_t *>(b_.buffer_data()) + (base & 0x10000) : nullptr;
++    }
+     Check read(uint32_t addr, uint32_t mask, uint32_t &value) override;
+     void write(uint32_t addr, uint32_t data, uint32_t mask) override;
+     void measured_mismatch(uint32_t addr, uint32_t ours, uint32_t mame) override;
+diff --git a/src/runtime/model2_scsp.cpp b/src/runtime/model2_scsp.cpp
+index 3bc636a..aa210ec 100644
+--- a/src/runtime/model2_scsp.cpp
++++ b/src/runtime/model2_scsp.cpp
+@@ -324,7 +324,7 @@ struct Model2Scsp::Impl {
+         // Preserve attotime::from_ticks: ticks * floor(1e18/frequency).
+         const uint64_t attos=512*(1'000'000'000'000'000'000ull/frequency);
+         const uint64_t delay=(attos+999'999'999)/1'000'000'000;
+-        auto next=time.schedule_after(delay,[this,which](uint64_t) {
++        auto next=time.schedule_background_after(delay,[this,which](uint64_t) {
+             timer_tokens[which]={};
+             if(which==0) timerA_cb(); else if(which==1) timerB_cb(); else timerC_cb();
+         });
+@@ -342,7 +342,7 @@ struct Model2Scsp::Impl {
+         const uint64_t delay=frames?offset:1;
+         if(delay>std::numeric_limits<uint64_t>::max()-origin)
+             throw rt::Fatal("SCSP sample deadline overflow");
+-        sample_token=time.schedule_at(origin+delay,[this](uint64_t) {
++        sample_token=time.schedule_background_at(origin+delay,[this](uint64_t) {
+             sample_token={};
+             Stream stream;
+             DoMasterSamples(stream);
+@@ -371,7 +371,7 @@ struct Model2Scsp::Impl {
+         });
+     }
+     void schedule_tx(uint64_t delay) {
+-        const auto next=time.schedule_after(delay,[this](uint64_t) {
++        const auto next=time.schedule_background_after(delay,[this](uint64_t) {
+             tx_token={}; tx_clock=!tx_clock;
+             if(tx_clock && !tx_empty) {
+                 tra_callback();
+@@ -409,7 +409,7 @@ struct Model2Scsp::Impl {
+         return false;
+     }
+     void schedule_rx(uint64_t delay) {
+-        const auto next=time.schedule_after(delay,[this](uint64_t) {
++        const auto next=time.schedule_background_after(delay,[this](uint64_t) {
+             rx_token={}; rx_clock=!rx_clock;
+             if(!rx_clock && receive_bit(rx_line)) rcv_complete();
+             if(rx_synced) schedule_rx(16'000);
+diff --git a/src/runtime/model2_uart.h b/src/runtime/model2_uart.h
+index 7b36de4..b45f2b1 100644
+--- a/src/runtime/model2_uart.h
++++ b/src/runtime/model2_uart.h
+@@ -25,6 +25,21 @@ public:
+     void write_rxd(bool level) { rxd_ = level; }
+     void write_cts(bool level);
+     void write_dsr(bool level) { dsr_ = !level; }
++    // A lower bound, in full clocks, on when the ready outputs are next
++    // updated by the clocks alone (register accesses are the host's own).
++    unsigned quiet_clocks() const {
++        if (sync_byte_count_ || !baud_factor_) return 0;
++        const unsigned baud = unsigned(baud_factor_);
++        unsigned clocks = baud - unsigned(tx_divider_) % baud;
++        if (!tx_shift_empty_) clocks += unsigned(tx_length_ - tx_sent_) * baud;
++        if (command_ & 4) {
++            const unsigned last = rx_length_ > 0 ? unsigned(rx_length_ - 1) * baud : 0;
++            const unsigned rx = rx_sync_ ? unsigned(rx_divider_) + (last > unsigned(rx_received_) * baud ? last - unsigned(rx_received_) * baud : 0)
++                                         : 1 + 3 * baud / 2 + last;
++            if (rx < clocks) clocks = rx;
++        }
++        return clocks;
++    }
+     void write_txc(bool level); // transmit on falling edges
+     void write_rxc(bool level); // receive on rising edges
+     void write_syn(bool level);
+diff --git a/src/runtime/model2a_bus.cpp b/src/runtime/model2a_bus.cpp
+index b92a875..ab4d656 100644
+--- a/src/runtime/model2a_bus.cpp
++++ b/src/runtime/model2a_bus.cpp
+@@ -1,6 +1,7 @@
+ #include "runtime/model2a_bus.h"
+ #include "runtime/m2_replay_bus.h"
+ #include <cstdio>
++#include <cstring>
+ #include <utility>
+ 
+ namespace rt {
+@@ -50,6 +51,32 @@ Model2ABus::Model2ABus(std::vector<uint8_t> program, std::vector<uint8_t> data)
+         buffer_[offset + 2] = 0x80;
+         buffer_[offset + 3] = 0x07;
+     }
++    map_plain_memory();
++}
++
++void Model2ABus::map_plain_memory()
++{
++    pages_.assign(kFastPages, {});
++    for (uint32_t page = 0; page < kFastPages; ++page) {
++        const uint32_t base = page << 16;
++        // program and data ROM, the two work RAMs: all of them BURST
++        const bool rom = base < 0x00200000 || base >= 0x02000000;
++        if (!rom && !(base >= 0x00200000 && base < 0x00240000) && !(base >= 0x00500000 && base < 0x00600000)) continue;
++        const Mapping m = mapping(base);
++        if (!m.data || m.available < 0x10000 || !m.burst || m.read_only != rom) continue;
++        bool claimed = false;
++        for (uint32_t a = base; !claimed && a < base + 0x10000; a += rom ? 0x1000 : 4)
++            for (const DeviceModel *model : models_) if (model->claims(a)) { claimed = true; break; }
++        if (!claimed) pages_[page] = {m.data, rom ? nullptr : m.data};
++    }
++    for (uint32_t page = 0x90; page < 0x98; ++page) {
++        const uint32_t base = page << 16;
++        DeviceModel *owner = nullptr;
++        bool shared = false;
++        for (uint32_t a = base; a < base + 0x10000; a += 4)
++            for (DeviceModel *model : models_) if (model->claims(a)) { if (owner && owner != model) shared = true; owner = model; }
++        if (uint8_t *memory = owner && !shared ? owner->plain_page(base) : nullptr) pages_[page] = {memory, memory};
++    }
+ }
+ 
+ Model2ABus::Mapping Model2ABus::mapping(uint32_t address)
+@@ -81,16 +108,46 @@ Model2ABus::Mapping Model2ABus::mapping(uint32_t address)
+     return {nullptr, 0, false, false};
+ }
+ 
+-uint32_t Model2ABus::read(uint32_t address, unsigned width)
++uint8_t Model2ABus::find_route(uint32_t page)
++{
++    size_t only = 0;
++    unsigned owners = 0;
++    for (size_t i = 0; i < models_.size(); ++i)
++        for (uint32_t offset = 0; offset < 0x10000; offset += 4)
++            if (models_[i]->claims((page << 16) + offset)) { only = i; ++owners; break; }
++    return owners == 1 && only < 250 ? uint8_t(only + 2) : uint8_t(1);
++}
++
++DeviceModel *Model2ABus::device(uint32_t address)
+ {
++    if (route_.empty()) {
++        if (before_access_) before_access_();
++        return nullptr;
++    }
++    uint8_t &route = route_[address >> 16];
++    if (!route) route = find_route(address >> 16);
++    DeviceModel *found = nullptr;
++    if (route > 1) {
++        if (models_[route - 2]->claims(address)) found = models_[route - 2];
++    } else for (DeviceModel *model : models_) if (model->claims(address)) { found = model; break; }
++    const DeviceModel::Needs needs = found ? found->needs(address) : DeviceModel::Needs::Still;
++    // Nothing due and nothing here depends on the exact time: go ahead.
++    if (needs == DeviceModel::Needs::Still && at_rest()) return found;
+     if (before_access_) before_access_();
+-    for (DeviceModel *model : models_) if (model->claims(address)) {
++    if (needs == DeviceModel::Needs::Serial && before_serial_) before_serial_();
++    return found;
++}
++
++uint32_t Model2ABus::read(uint32_t address, unsigned width)
++{
++    if (DeviceModel *model = device(address)) {
+         const unsigned lane = address & 3;
+         if (lane + width > 4 || !model->claims(address + width - 1))
+             throw Model2AAccess(address, width, false, 0);
+         const uint32_t mask = uint32_t((uint64_t(1) << (width * 8)) - 1);
+         uint32_t value = 0;
+         (void)model->read(address & ~3u, mask << (lane * 8), value);
++        if (model->needs(address) != DeviceModel::Needs::Still) touched();
+         return (value >> (lane * 8)) & mask;
+     }
+     // IRQ request/enable reset to zero. Enabling any source remains fenced
+@@ -110,13 +167,13 @@ uint32_t Model2ABus::read(uint32_t address, unsigned width)
+ 
+ void Model2ABus::write(uint32_t address, unsigned width, uint32_t value)
+ {
+-    if (before_access_) before_access_();
+-    for (DeviceModel *model : models_) if (model->claims(address)) {
++    if (DeviceModel *model = device(address)) {
+         const unsigned lane = address & 3;
+         if (lane + width > 4 || !model->claims(address + width - 1))
+             throw Model2AAccess(address, width, true, value);
+         const uint32_t mask = uint32_t((uint64_t(1) << (width * 8)) - 1);
+         model->write(address & ~3u, (value & mask) << (lane * 8), mask << (lane * 8));
++        if (model->needs(address) != DeviceModel::Needs::Still) touched();
+         return;
+     }
+     if (address >= 0x00e80000 && uint64_t(address) + width <= 0x00e80008) {
+@@ -144,11 +201,17 @@ uint32_t Model2ABus::fetch(uint32_t address) { return read(address, 4); }
+ uint8_t Model2ABus::read_byte(uint32_t address) { return uint8_t(read(address, 1)); }
+ uint16_t Model2ABus::read_word(uint32_t address) { return uint16_t(read(address, 2)); }
+ uint32_t Model2ABus::read_dword(uint32_t address) { return read(address, 4); }
++uint32_t Model2ABus::peek(uint32_t address) {
++    const Mapping place = mapping(address);
++    uint32_t value = 0;
++    if (place.data && place.available >= 4) std::memcpy(&value, place.data, 4);
++    return value;
++}
+ void Model2ABus::write_byte(uint32_t a, uint8_t v) { write(a, 1, v); }
+ void Model2ABus::write_word(uint32_t a, uint16_t v) { write(a, 2, v); }
+ void Model2ABus::write_dword(uint32_t a, uint32_t v) { write(a, 4, v); }
+ uint16_t Model2ABus::flags(uint32_t address) {
+-    if (before_access_) before_access_();
++    if (before_access_ && !at_rest()) before_access_();
+     for (const DeviceModel *model : models_) if (model->claims(address)) {
+         if (const uint16_t device_flags = model->flags(address)) return device_flags;
+     }
+diff --git a/src/runtime/model2a_bus.h b/src/runtime/model2a_bus.h
+index 614b732..837d34a 100644
+--- a/src/runtime/model2a_bus.h
++++ b/src/runtime/model2a_bus.h
+@@ -34,8 +34,13 @@ public:
+         backup_ = image;
+     }
+     // Attach before CPU reset. The caller owns the shared native device model.
+-    void set_model(DeviceModel *model) { models_.clear(); add_model(model); }
+-    void add_model(DeviceModel *model) { if (model) models_.push_back(model); }
++    void set_model(DeviceModel *model) { models_.clear(); map_plain_memory(); add_model(model); }
++    void add_model(DeviceModel *model) { if (model) { models_.push_back(model); route_.assign(0x10000, 0); map_plain_memory(); } }
++    // Pages of memory no device claims, for the core's direct accesses.
++    const FastPage *plain_pages() const { return pages_.data(); }
++    // A device access may change what is due next: it clears *due.
++    void set_due(uint64_t *due, const uint64_t *cycles) { due_ = due; cycles_ = cycles; }
++    void set_before_serial(std::function<void()> callback) { before_serial_ = std::move(callback); }
+     // Host time is synchronized before each memory access and burst query.
+     // The host must guard recursive accesses from device event callbacks.
+     void set_before_access(std::function<void()> callback) { before_access_ = std::move(callback); }
+@@ -45,6 +50,8 @@ public:
+     uint8_t read_byte(uint32_t address) override;
+     uint16_t read_word(uint32_t address) override;
+     uint32_t read_dword(uint32_t address) override;
++    // A word of memory without any of the effects of a real access.
++    uint32_t peek(uint32_t address);
+     void write_byte(uint32_t address, uint8_t value) override;
+     void write_word(uint32_t address, uint16_t value) override;
+     void write_dword(uint32_t address, uint32_t value) override;
+@@ -55,7 +62,24 @@ private:
+     Mapping mapping(uint32_t address);
+     uint32_t read(uint32_t address, unsigned width);
+     void write(uint32_t address, unsigned width, uint32_t value);
++    void map_plain_memory();
++    void touched() { if (due_) *due_ = 0; }
+     Diagnostics diagnostics_;
++    std::vector<FastPage> pages_;
++    uint64_t *due_ = nullptr;
++    const uint64_t *cycles_ = nullptr;
++    std::function<void()> before_serial_;
++    bool at_rest() const {
++#ifdef M2_TRACK_DISPATCH
++        return false; // the tests compare how often time is brought up
++#else
++        return due_ && *cycles_ < *due_;
++#endif
++    }
++    // The device at an address, after bringing the board up to date for it.
++    DeviceModel *device(uint32_t address);
++    std::vector<uint8_t> route_; // 64 KB page -> 0 unknown, 1 several or none, else its only device + 2
++    uint8_t find_route(uint32_t page);
+     std::function<void()> before_access_;
+     std::vector<DeviceModel *> models_;
+     std::vector<uint8_t> program_, data_, ram_, work_, buffer_, cpu_control_, backup_;
+diff --git a/src/runtime/model2a_clock.cpp b/src/runtime/model2a_clock.cpp
+index 7a00e53..aca4632 100644
+--- a/src/runtime/model2a_clock.cpp
++++ b/src/runtime/model2a_clock.cpp
+@@ -34,42 +34,67 @@ namespace rt {
+ std::optional<uint64_t> Model2AClock::next_deadline() const
+ {
+     if (events_.empty()) return std::nullopt;
+-    return events_.begin()->first.first;
++    return events_.back().deadline_ns;
++}
++
++uint64_t Model2AClock::next_foreground() const
++{
++    for (size_t i = events_.size(); i-- > 0;)
++        if (!events_[i].background) return events_[i].deadline_ns;
++    return UINT64_MAX;
+ }
+ 
+ Model2AClock::Snapshot Model2AClock::snapshot() const
+ {
+     Snapshot state{now_ns_, insertion_, {}};
+     state.pending.reserve(events_.size());
+-    for (const auto &[key, callback] : events_) {
+-        (void)callback;
+-        state.pending.push_back(Token{key.first, key.second});
+-    }
++    for (size_t i = events_.size(); i-- > 0;)
++        state.pending.push_back(Token{events_[i].deadline_ns, events_[i].insertion});
+     return state;
+ }
+ 
+-Model2AClock::Token Model2AClock::schedule_at(uint64_t deadline_ns, Callback callback)
++Model2AClock::Token Model2AClock::insert(uint64_t deadline_ns, Callback callback, bool background)
+ {
+     if (!callback) throw Fatal("Model2A clock event requires a callback");
+     if (deadline_ns < now_ns_) throw Fatal("Model2A clock cannot schedule into the past");
+     if (insertion_ == std::numeric_limits<uint64_t>::max())
+         throw Fatal("Model2A clock insertion counter overflow");
+     const Token token{deadline_ns, insertion_ + 1};
+-    events_.emplace(Key{token.deadline_ns, token.insertion}, std::move(callback));
++    // A new event comes after every event of the same deadline.
++    size_t at = events_.size();
++    while (at > 0 && events_[at - 1].deadline_ns <= deadline_ns) --at;
++    events_.insert(events_.begin() + ptrdiff_t(at), Event{deadline_ns, token.insertion, background, std::move(callback)});
+     insertion_ = token.insertion;
+     return token;
+ }
+ 
++Model2AClock::Token Model2AClock::schedule_at(uint64_t deadline_ns, Callback callback)
++{
++    return insert(deadline_ns, std::move(callback), false);
++}
++
+ Model2AClock::Token Model2AClock::schedule_after(uint64_t delay_ns, Callback callback)
+ {
+     if (delay_ns > std::numeric_limits<uint64_t>::max() - now_ns_)
+         throw Fatal("Model2A clock event deadline overflow");
+-    return schedule_at(now_ns_ + delay_ns, std::move(callback));
++    return insert(now_ns_ + delay_ns, std::move(callback), false);
++}
++
++Model2AClock::Token Model2AClock::schedule_background_after(uint64_t delay_ns, Callback callback)
++{
++    if (delay_ns > std::numeric_limits<uint64_t>::max() - now_ns_)
++        throw Fatal("Model2A clock event deadline overflow");
++    return insert(now_ns_ + delay_ns, std::move(callback), true);
+ }
+ 
+ void Model2AClock::cancel(Token token)
+ {
+-    if (token.insertion) events_.erase(Key{token.deadline_ns, token.insertion});
++    if (!token.insertion) return;
++    for (size_t i = events_.size(); i-- > 0;)
++        if (events_[i].insertion == token.insertion && events_[i].deadline_ns == token.deadline_ns) {
++            events_.erase(events_.begin() + ptrdiff_t(i));
++            return;
++        }
+ }
+ 
+ Model2AClock::Token Model2AClock::reschedule_at(Token token, uint64_t deadline_ns, Callback callback)
+@@ -87,12 +112,15 @@ void Model2AClock::advance(uint64_t target_ns)
+         throw Fatal("Model2A clock callback cannot recursively advance time");
+     }
+     if (target_ns < now_ns_) throw Fatal("Model2A clock moved backwards");
++    if (target_ns < next_any()) { now_ns_ = target_ns; return; }
+     advancing_ = true;
++    target_ns_ = target_ns;
+     try {
+-        while (!events_.empty() && events_.begin()->first.first <= target_ns) {
+-            auto event = events_.extract(events_.begin());
+-            now_ns_ = event.key().first;
+-            event.mapped()(now_ns_);
++        while (!events_.empty() && events_.back().deadline_ns <= target_ns) {
++            Event event = std::move(events_.back());
++            events_.pop_back();
++            now_ns_ = event.deadline_ns;
++            event.callback(now_ns_);
+         }
+         now_ns_ = target_ns;
+         advancing_ = false;
+diff --git a/src/runtime/model2a_clock.h b/src/runtime/model2a_clock.h
+index 723ef2f..8e7b39d 100644
+--- a/src/runtime/model2a_clock.h
++++ b/src/runtime/model2a_clock.h
+@@ -4,8 +4,8 @@
+ 
+ #include <cstdint>
+ #include <functional>
+-#include <map>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
+ namespace rt {
+@@ -24,7 +24,7 @@ public:
+         std::vector<Token> pending; // deadline/insertion order; excludes callbacks
+         bool operator==(const Snapshot &) const = default;
+     };
+-    explicit Model2AClock(uint64_t start_ns = 0) : now_ns_(start_ns) {}
++    explicit Model2AClock(uint64_t start_ns = 0) : now_ns_(start_ns) { events_.reserve(64); }
+     Model2AClock(const Model2AClock &) = delete;
+     Model2AClock &operator=(const Model2AClock &) = delete;
+     Model2AClock(Model2AClock &&) = delete;
+@@ -37,6 +37,22 @@ public:
+     Snapshot snapshot() const;
+     Token schedule_at(uint64_t deadline_ns, Callback callback);
+     Token schedule_after(uint64_t delay_ns, Callback callback);
++    // Background events (sound board, serial clock) share the one queue and
++    // its exact order. The host may only leave them out of next_foreground().
++    Token schedule_background_at(uint64_t deadline_ns, Callback callback) { return insert(deadline_ns, std::move(callback), true); }
++    Token schedule_background_after(uint64_t delay_ns, Callback callback);
++    uint64_t next_any() const { return events_.empty() ? UINT64_MAX : events_.back().deadline_ns; }
++    uint64_t next_foreground() const;
++    // From inside a callback: stands for scheduling that callback again at
++    // deadline_ns and having it delivered at once. Succeeds only when nothing
++    // else would be delivered before it in this advance().
++    bool try_continue(uint64_t deadline_ns) {
++        if (!advancing_ || deadline_ns > target_ns_ || deadline_ns < now_ns_ ||
++            insertion_ == UINT64_MAX || (!events_.empty() && events_.back().deadline_ns <= deadline_ns)) return false;
++        ++insertion_;
++        now_ns_ = deadline_ns;
++        return true;
++    }
+     // Tokens belong to their originating clock. Canceling an already delivered
+     // or canceled token is harmless. Replacement receives a fresh global order.
+     void cancel(Token token);
+@@ -44,10 +60,11 @@ public:
+     void advance(uint64_t target_ns);
+ 
+ private:
+-    using Key = std::pair<uint64_t, uint64_t>;
+-    uint64_t now_ns_ = 0, insertion_ = 0;
++    struct Event { uint64_t deadline_ns, insertion; bool background; Callback callback; };
++    Token insert(uint64_t deadline_ns, Callback callback, bool background);
++    uint64_t now_ns_ = 0, insertion_ = 0, target_ns_ = 0;
+     bool advancing_ = false;
+-    std::map<Key, Callback> events_;
++    std::vector<Event> events_; // latest first: the next event is at the back
+ };
+ 
+ // Pinned screen_device startup/phase for model2_screen's fixed raw timing.
+diff --git a/src/runtime/model2a_control.cpp b/src/runtime/model2a_control.cpp
+index a14c0fe..0fcdf41 100644
+--- a/src/runtime/model2a_control.cpp
++++ b/src/runtime/model2a_control.cpp
+@@ -160,6 +160,17 @@ void Model2AControl::vblank()
+     }
+ }
+ 
++void Model2AControl::sound_ready_batch(bool tx, bool rx, bool any)
++{
++    advance(clock_());
++    tx_ready_ = tx;
++    rx_ready_ = rx;
++    if (any && (enable_ & kSound)) {
++        request_ |= kSound;
++        update_lines();
++    }
++}
++
+ void Model2AControl::sound_ready(bool tx, bool rx)
+ {
+     advance(clock_());
+diff --git a/src/runtime/model2a_control.h b/src/runtime/model2a_control.h
+index a1d94dc..9e6cc99 100644
+--- a/src/runtime/model2a_control.h
++++ b/src/runtime/model2a_control.h
+@@ -37,10 +37,17 @@ public:
+     // synchronously enter an interrupt. No instructions-to-time conversion.
+     void advance(uint64_t now_ns);
+     void vblank(); // Rising vblank only; the host schedules screen timing.
++    // Several sound_ready() calls taken together, none of which could be seen
++    // in between: the last levels, and whether any had a ready one.
++    void sound_ready_batch(bool tx, bool rx, bool any);
+     void sound_ready(bool tx, bool rx); // Actual external UART pin levels.
+     std::function<void(unsigned line, bool asserted)> on_irq_line;
+     bool irq_line(unsigned line) const;
+     const std::array<bool, 4> &irq_lines() const { return irq_lines_; }
++    // True when nothing the serial chip does can move an interrupt line: its
++    // interrupt is off, or already requested (sound_request()).
++    static constexpr uint32_t kSoundMask = 1u << 10;
++    bool serial_irq_settled() const { return !(enable_ & kSoundMask) || (request_ & kSoundMask); }
+     uint64_t now_ns() const { return event_clock_->now_ns(); } // Callback deadline.
+ 
+     struct TimerState {
+@@ -69,6 +76,7 @@ public:
+     Snapshot snapshot() const;
+ 
+     bool claims(uint32_t address) const override;
++    Needs needs(uint32_t address) const override { return address >= 0x00f00000 ? Needs::Clock : Needs::Serial; }
+     Check read(uint32_t address, uint32_t mask, uint32_t &value) override;
+     void write(uint32_t address, uint32_t data, uint32_t mask) override;
+     void measured_mismatch(uint32_t address, uint32_t ours, uint32_t mame) override;
+diff --git a/src/runtime/model2a_machine.cpp b/src/runtime/model2a_machine.cpp
+index 1806589..21bf6c6 100644
+--- a/src/runtime/model2a_machine.cpp
++++ b/src/runtime/model2a_machine.cpp
+@@ -1,4 +1,13 @@
+ #include "runtime/model2a_machine.h"
++#include <algorithm>
++#include <atomic>
++#include <exception>
++#ifdef __SWITCH__
++extern "C" void svcSleepThread(int64_t ns); // <switch.h> has macros named like this project's functions
++#else
++#include <chrono>
++#include <thread>
++#endif
+ #include "runtime/model2a_clock.h"
+ #include "runtime/gen_support.h"
+ #ifdef M2_SRALLY_CONTROL
+@@ -46,8 +55,9 @@ private:
+ struct Model2AMachine::Impl {
+     Options options;
+     Model2AClock clock; // Outlives every callback and attached device.
+-    Model2ABus bus;
+-    Cpu cpu;
++    alignas(256) Model2AClock sound_clock; // likewise
++    alignas(256) Model2ABus bus;
++    alignas(256) Cpu cpu;
+     Lockstep schedule;
+     gen::Env env;
+     bool syncing = false;
+@@ -70,7 +80,7 @@ struct Model2AMachine::Impl {
+ #ifdef M2_SRALLY_UART
+     std::unique_ptr<Model2UART> uart_chip;
+     std::unique_ptr<Model2AUART> uart;
+-    bool uart_clock_level = false, tx_pin_level = true;
++    alignas(256) bool uart_clock_level = false, tx_pin_level = true; // the sound side's, down to `sound`
+     uint64_t tx_pin_changes = 0;
+     std::function<void(uint64_t)> uart_tick;
+ #endif
+@@ -82,7 +92,7 @@ struct Model2AMachine::Impl {
+     std::unique_ptr<snd::Model2ASound> sound;
+ #endif
+ #ifdef M2_SRALLY_IO
+-    std::unique_ptr<Model2Eeprom> eeprom;
++    alignas(256) std::unique_ptr<Model2Eeprom> eeprom;
+     std::unique_ptr<Model2AIO> io;
+ #endif
+ #ifdef M2_SRALLY_TGP
+@@ -92,12 +102,15 @@ struct Model2AMachine::Impl {
+ #ifdef M2_SRALLY_VIDEO
+     std::unique_ptr<Geo> geo;
+     std::unique_ptr<Model2AVideo> video;
++    std::function<void()> picture_guard;
+ #endif
+ 
+     Impl(Images images, Options opts) : options(opts),
+         bus(std::move(images.program), std::move(images.main_data)),
+         cpu(&bus), schedule(cpu), env{cpu, schedule}
+     {
++        if (options.sound_thread && !(options.instruction_boundary_hook && options.uart))
++            throw Fatal("the sound thread requires the boundary hook and the UART");
+         if (options.video && !options.tgp) throw Fatal("Model2A video requires TGP");
+         if (options.screen && !(options.video && options.control)) throw Fatal("Model2A screen requires video and control");
+         if (options.uart && !options.control) throw Fatal("Model2A UART requires control");
+@@ -135,7 +148,10 @@ struct Model2AMachine::Impl {
+             uart = std::make_unique<Model2AUART>(*uart_chip);
+             Model2UART::Callbacks callbacks;
+             callbacks.tx_ready = callbacks.rx_ready = [this](bool) {
+-                control->sound_ready(uart_chip->tx_ready(), uart_chip->rx_ready());
++                if (!behind) { control->sound_ready(uart_chip->tx_ready(), uart_chip->rx_ready()); return; }
++                // Advancing the sound board's own clock: kept for level_sound().
++                ready_noted = true;
++                ready_any |= uart_chip->tx_ready() || uart_chip->rx_ready();
+             };
+             callbacks.txd = [this](bool level) {
+                 if (level != tx_pin_level) ++tx_pin_changes;
+@@ -148,18 +164,20 @@ struct Model2AMachine::Impl {
+             uart->reset();
+             bus.add_model(uart.get());
+             uart_tick = [this](uint64_t) {
+-                uart_clock_level = !uart_clock_level;
+-                uart->clock_edge(uart_clock_level);
+-                clock.schedule_after(1000, uart_tick);
++                do {
++                    uart_clock_level = !uart_clock_level;
++                    uart->clock_edge(uart_clock_level);
++                } while (sound_time().try_continue(sound_time().now_ns() + 1000));
++                sound_time().schedule_background_after(1000, [this](uint64_t t) { uart_tick(t); });
+             };
+-            clock.schedule_after(1000, uart_tick);
++            sound_time().schedule_background_after(1000, [this](uint64_t t) { uart_tick(t); });
+         }
+ #else
+         if (options.uart) throw Fatal("UART support is not compiled");
+ #endif
+ #ifdef M2_SRALLY_SOUND
+         if (options.sound) {
+-            sound = std::make_unique<snd::Model2ASound>(clock,
++            sound = std::make_unique<snd::Model2ASound>(sound_time(),
+                 snd::Model2ASound::Images{std::move(images.sound_program), std::move(images.sound_samples)},
+                 [this] { return sound_random(); });
+             sound->on_midi_tx = [this](bool level) { uart_chip->write_rxd(level); };
+@@ -213,6 +231,7 @@ struct Model2AMachine::Impl {
+ #ifdef M2_SRALLY_SCREEN
+         if (screen) {
+             screen->on_begin = [this](uint64_t, uint64_t frame) {
++                if (picture_guard) picture_guard();
+                 if (!(video->video_control() & 1) || !(frame & 1)) {
+                     geo->zclip_w(video->zclip());
+                     geo->parse(tgp->geo_read_start());
+@@ -234,6 +253,9 @@ struct Model2AMachine::Impl {
+             };
+         }
+ #endif
++        bus.set_due(&cpu.due_cycles, &cpu.reference_cycles);
++        if (options.sound_thread) bus.set_before_serial([this] { if (!syncing) { quiet_until = 0; level_sound(clock.now_ns()); } });
++        cpu.bus.set_pages(bus.plain_pages());
+         cpu.reset();
+ #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
+         if (options.instruction_boundary_hook)
+@@ -246,14 +268,111 @@ struct Model2AMachine::Impl {
+         if (cpu.reference_cycles > std::numeric_limits<uint64_t>::max() / 40)
+             throw Fatal("Model2A reference clock overflow");
+         syncing = true;
+-        try { clock.advance(cpu.reference_cycles * 40); }
++        try {
++            const uint64_t now = cpu.reference_cycles * 40;
++            if (options.sound_thread) {
++                // What the sound board did before each board event comes first.
++                while (clock.next_any() <= now) {
++                    const uint64_t event = clock.next_any();
++                    level_sound(event);
++                    clock.advance(event);
++                }
++                goal.store(now, std::memory_order_release);
++            }
++            clock.advance(now);
++        }
+         catch (...) { syncing = false; throw; }
+         syncing = false;
+     }
+ 
++    // --- the sound board behind the game (sound_thread) ---
++    alignas(256) std::atomic<uint64_t> goal{0};
++    alignas(256) std::atomic<uint64_t> reached{0};
++    std::atomic<bool> worker_quit{false}, worker_failed{false};
++    std::exception_ptr worker_error;
++    uint64_t quiet_until = 0; // the sound board cannot raise an interrupt before
++    bool worker = false;
++    alignas(256) bool behind = false, ready_noted = false, ready_any = false;
++    alignas(256) char end_of_shared = 0;
++    Model2AClock &sound_time() { return options.sound_thread ? sound_clock : clock; }
++    static void relax() {
++#if defined(__aarch64__)
++        asm volatile("yield");
++#elif defined(__x86_64__)
++        __builtin_ia32_pause();
++#endif
++    }
++    // Bring the sound board to `now` and take what it did. After this the
++    // worker rests until goal moves, so its state is the caller's.
++    void level_sound(uint64_t now) {
++        if (worker) {
++            if (goal.load(std::memory_order_relaxed) < now) goal.store(now, std::memory_order_release);
++            while (reached.load(std::memory_order_acquire) < goal.load(std::memory_order_relaxed)) relax();
++            if (worker_failed.load(std::memory_order_acquire)) std::rethrow_exception(worker_error);
++        } else if (sound_clock.now_ns() < now) {
++            behind = true;
++            try { sound_clock.advance(now); } catch (...) { behind = false; throw; }
++            behind = false;
++        }
++#ifdef M2_SRALLY_UART
++        if (ready_noted) {
++            const bool any = ready_any;
++            ready_noted = ready_any = false;
++            control->sound_ready_batch(uart_chip->tx_ready(), uart_chip->rx_ready(), any);
++        }
++#endif
++    }
++    void sound_worker() {
++        unsigned idle = 0;
++        while (!worker_quit.load(std::memory_order_acquire)) {
++            const uint64_t to = goal.load(std::memory_order_acquire);
++            if (to > reached.load(std::memory_order_relaxed)) {
++                if (!worker_failed.load(std::memory_order_relaxed)) {
++                    behind = true;
++                    try { sound_clock.advance(to); }
++                    catch (...) { worker_error = std::current_exception(); worker_failed.store(true, std::memory_order_release); }
++                    behind = false;
++                }
++                reached.store(to, std::memory_order_release);
++                idle = 0;
++            } else if (++idle < 20000) relax();
++#ifdef __SWITCH__
++            else svcSleepThread(50000); // the game rests too
++#else
++            else std::this_thread::sleep_for(std::chrono::microseconds(50));
++#endif
++        }
++    }
++
+ #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
+     using BoundaryAction = Lockstep::BoundaryAction;
++    // Until which cycle the core can run on its own. Exact: sound board and
++    // serial events may wait for the next board event or device access (which
++    // delivers them first, in order) only while they cannot raise an interrupt.
++    unsigned serial_quiet_clocks() const { // of 2 us
++#ifdef M2_SRALLY_UART
++        if (uart_chip) return uart_chip->quiet_clocks();
++#endif
++        return 0;
++    }
++    void update_due() {
++        cpu.due_cycles = 0;
++        if (!irq_edges.empty()) return;
++        uint64_t next = clock.next_foreground();
++        if (!control->serial_irq_settled()) {
++            if (options.sound_thread) next = std::min(next, quiet_until);
++            else {
++                const unsigned clocks = serial_quiet_clocks();
++                next = std::min(next, clocks > 1 ? clock.now_ns() + uint64_t(clocks - 1) * 2000 : clock.next_any());
++            }
++        }
++        // Let the sound board's thread follow closely.
++        if (options.sound_thread) next = std::min(next, clock.now_ns() + 10'000);
++        cpu.quiet_pc = cpu.m_PC;
++        cpu.due_cycles = next >= UINT64_MAX - 39 ? UINT64_MAX / 40 + 1 : (next + 39) / 40;
++    }
+     BoundaryAction prepare_instruction() {
++        cpu.due_cycles = 0;
+         // This is the old post-gen frame check. It precedes even an exact
+         // budget tie, and must not advance devices past the completed frame.
+         if (boundary_until_frame && frames_rendered != boundary_first_frame) {
+@@ -271,6 +390,14 @@ struct Model2AMachine::Impl {
+             return BoundaryAction::Continue;
+         const uint32_t before = cpu.m_IP;
+         synchronize();
++        if (options.sound_thread) {
++            if (control->serial_irq_settled()) quiet_until = 0;
++            else if (clock.now_ns() >= quiet_until) {
++                level_sound(clock.now_ns());
++                const unsigned clocks = serial_quiet_clocks();
++                quiet_until = clocks > 1 ? clock.now_ns() + uint64_t(clocks - 1) * 2000 : sound_clock.next_any();
++            }
++        }
+         while (!irq_edges.empty()) {
+             const auto [line, asserted] = irq_edges.front();
+             irq_edges.pop_front();
+@@ -285,6 +412,7 @@ struct Model2AMachine::Impl {
+             boundary_reason = Reason::Frame;
+             return BoundaryAction::Yield;
+         }
++        update_due();
+         return cpu.m_IP != before ? BoundaryAction::Redispatch : BoundaryAction::Continue;
+     }
+     static BoundaryAction instruction_boundary(void *context, uint64_t) {
+@@ -293,7 +421,7 @@ struct Model2AMachine::Impl {
+         if (action == BoundaryAction::Continue)
+             // Only a known generated label calls here. Record its attempted
+             // instruction before live-word guards, never a missing target.
+-            self.previous_dispatch = self.cpu.m_IP;
++            self.previous_dispatch = self.cpu.last_dispatch = self.cpu.m_IP;
+         return action;
+     }
+ #endif
+@@ -302,10 +430,23 @@ struct Model2AMachine::Impl {
+         return {reason, cpu.m_IP, schedule.count, std::move(message)};
+     }
+     RunResult run(uint64_t budget, bool until_frame) {
++        RunResult r = run_core(budget, until_frame);
++        // The caller may look at everything: nothing is left running.
++        if (options.sound_thread) {
++            try { level_sound(std::max(clock.now_ns(), goal.load(std::memory_order_relaxed))); }
++            catch (const std::exception &error) {
++                stopped = result(Reason::RuntimeError, error.what());
++                return *stopped;
++            }
++        }
++        return r;
++    }
++    RunResult run_core(uint64_t budget, bool until_frame) {
+         if (stopped) return *stopped;
+         if (budget > UINT64_MAX - schedule.count) throw Fatal("instruction budget overflow");
+         if (until_frame && !options.screen) throw Fatal("run_until_frame requires the screen clock");
+         const uint64_t target = schedule.count + budget, first_frame = frames_rendered;
++        cpu.due_cycles = 0; // inputs or state may have changed since the last run
+ #ifdef M2_INSTRUCTION_BOUNDARY_HOOK
+         if (options.instruction_boundary_hook) {
+             schedule.reset_boundary_yield();
+@@ -368,6 +509,42 @@ Model2AMachine::Model2AMachine(Images images, Options options) : impl_(std::make
+ Model2AMachine::~Model2AMachine() = default;
+ Model2AMachine::RunResult Model2AMachine::run_for(uint64_t budget) { return impl_->run(budget, false); }
+ Model2AMachine::RunResult Model2AMachine::run_until_frame(uint64_t budget) { return impl_->run(budget, true); }
++void Model2AMachine::start_sound_worker() {
++    auto &m = *impl_;
++    if (!m.options.sound_thread) throw Fatal("the sound thread is not enabled");
++    m.goal = m.sound_clock.now_ns();
++    m.reached = m.sound_clock.now_ns();
++    m.worker_quit = false;
++    m.worker = true;
++}
++void Model2AMachine::sound_worker() { impl_->sound_worker(); }
++void Model2AMachine::stop_sound_worker() { impl_->worker_quit = true; }
++void Model2AMachine::set_wide_margin(int pixels) {
++#ifdef M2_SRALLY_VIDEO
++    if (!impl_->video || !impl_->geo) return;
++    if (impl_->picture_guard) impl_->picture_guard();
++    impl_->geo->set_wide_margin(pixels);
++    impl_->video->video().set_wide_margin(pixels);
++#else
++    (void)pixels;
++#endif
++}
++uint32_t Model2AMachine::peek(uint32_t address) { return impl_->bus.peek(address); }
++uint8_t Model2AMachine::drive_command() const {
++#ifdef M2_SRALLY_IO
++    if (impl_->io) return impl_->io->drive_command();
++#endif
++    return 0;
++}
++
++void Model2AMachine::set_picture_guard(std::function<void()> wait) {
++#ifdef M2_SRALLY_VIDEO
++    impl_->picture_guard = wait;
++    if (impl_->video) impl_->video->set_picture_guard(std::move(wait));
++#else
++    (void)wait;
++#endif
++}
+ const Cpu &Model2AMachine::cpu() const { return impl_->cpu; }
+ const Model2ABus::Diagnostics &Model2AMachine::diagnostics() const { return impl_->bus.diagnostics(); }
+ Model2AMachine::Stats Model2AMachine::stats(bool hash_screen) const {
+@@ -375,6 +552,15 @@ Model2AMachine::Stats Model2AMachine::stats(bool hash_screen) const {
+     Stats s;
+     s.instructions = m.schedule.count; s.reference_cycles = m.cpu.reference_cycles;
+     s.board_time_ns = m.clock.now_ns(); s.pc = m.cpu.m_IP; s.previous_dispatch = m.previous_dispatch;
++#ifdef M2_TRACK_DISPATCH
++    if (m.options.instruction_boundary_hook) {
++        s.previous_dispatch = m.cpu.last_dispatch;
++        s.board_time_ns = std::max(s.board_time_ns, m.cpu.last_sync * 40);
++    }
++#else
++    // the board may lag behind the core while nothing on it is due
++    if (m.cpu.reference_cycles <= UINT64_MAX / 40) s.board_time_ns = std::max(s.board_time_ns, m.cpu.reference_cycles * 40);
++#endif
+     s.frames_rendered = m.frames_rendered; s.frames_parsed = m.frames_parsed;
+     s.frames_with_geometry = m.frames_with_geometry; s.first_geometry_frame = m.first_geometry_frame;
+     s.irq_entries = unsigned(m.schedule.interrupts());
+diff --git a/src/runtime/model2a_machine.h b/src/runtime/model2a_machine.h
+index b382094..b44ffca 100644
+--- a/src/runtime/model2a_machine.h
++++ b/src/runtime/model2a_machine.h
+@@ -5,6 +5,7 @@
+ #include "runtime/model2a_io.h"
+ #include <memory>
+ #include <string>
++#include <functional>
+ #include <vector>
+ 
+ namespace rt {
+@@ -22,6 +23,10 @@ public:
+         // Requires an enabled runtime and separately verified generated chunks.
+         // False retains the original one-instruction outer loop for comparison.
+         bool instruction_boundary_hook = false;
++        // The sound board on a clock of its own, advanced by a thread of the
++        // host's (sound_worker) behind the game and brought level wherever the
++        // game could see a difference. Requires the boundary hook.
++        bool sound_thread = false;
+     };
+     enum class Reason { Frame, Budget, MissingCode, DeviceAccess, RuntimeError };
+     struct RunResult {
+@@ -58,10 +63,21 @@ public:
+     // Drains the bounded chip buffer (at most one second); never runs CPUs,
+     // advances board time or changes IRQ state. Empty when sound is disabled.
+     static constexpr unsigned kAudioRate = 44100;
++    // sound_thread: call start on the game's thread, then run sound_worker on
++    // another one; stop makes it return. Without them the game's thread does it.
++    void start_sound_worker();
++    void sound_worker();
++    void stop_sound_worker();
++    // See Model2AVideo::set_picture_guard; also called before each new frame.
++    void set_picture_guard(std::function<void()> wait);
+     std::vector<float> take_audio();
+     const Cpu &cpu() const;
+     const Model2ABus::Diagnostics &diagnostics() const;
+     Video &video();
++    // Shows `pixels` more of the 3D scene on each side (0: the cabinet's screen).
++    void set_wide_margin(int pixels);
++    uint32_t peek(uint32_t address); // a word of the game's memory, between frames
++    uint8_t drive_command() const;   // the last byte sent to the steering motor's board
+     Model2AIO::Inputs &inputs();
+     std::vector<uint8_t> save_eeprom() const;
+     void load_eeprom(const std::vector<uint8_t> &image);
+diff --git a/src/runtime/model2a_sound.cpp b/src/runtime/model2a_sound.cpp
+index 2f2d713..035851c 100644
+--- a/src/runtime/model2a_sound.cpp
++++ b/src/runtime/model2a_sound.cpp
+@@ -63,18 +63,20 @@ struct Model2ASound::Impl {
+         }
+         if (previous != 7 && cpu.irq_line == 7) cpu.nmi_pending = true;
+     }
+-    void schedule_next() {
++    uint64_t next_deadline() {
+         const uint64_t offset = Cpu68k::model2a_time_ns(cpu.cycles);
+         if (offset > std::numeric_limits<uint64_t>::max() - origin)
+             throw rt::Fatal("sound board deadline overflow");
+         const uint64_t deadline = origin + offset;
+         if (deadline <= clock.now_ns()) throw rt::Fatal("sound CPU did not advance its cycle deadline");
+-        next = clock.schedule_at(deadline, [this](uint64_t) { step(); });
++        return deadline;
+     }
++    void schedule_next() { next = clock.schedule_background_at(next_deadline(), [this](uint64_t) { step(); }); }
+     void step() {
+         next = {};
+         if (status != Status::Running) return;
+         try {
++          for (;;) {
+             if (cpu.nmi_pending || cpu.irq_line > cpu.mask()) {
+                 cpu.take_irq(cpu.nmi_pending ? 7 : cpu.irq_line);
+                 ++irq_entries;
+@@ -91,7 +93,11 @@ struct Model2ASound::Impl {
+                 if (schedule.count != before + 1)
+                     throw rt::Fatal("sound callback did not execute exactly one instruction");
+             }
+-            schedule_next();
++            const uint64_t deadline = next_deadline();
++            if (clock.try_continue(deadline)) continue; // nothing else is due before the next instruction
++            next = clock.schedule_background_at(deadline, [this](uint64_t) { step(); });
++            return;
++          }
+         } catch (const std::exception &failure) {
+             if (status == Status::Running) status = Status::RuntimeError;
+             char address[16];
+diff --git a/src/runtime/model2a_uart.h b/src/runtime/model2a_uart.h
+index 7848210..d16bc96 100644
+--- a/src/runtime/model2a_uart.h
++++ b/src/runtime/model2a_uart.h
+@@ -17,6 +17,7 @@ public:
+     void clock_edge(bool level) { chip_.write_txc(level); chip_.write_rxc(level); }
+     Model2UART &chip() { return chip_; }
+     bool claims(uint32_t address) const override;
++    Needs needs(uint32_t) const override { return Needs::Serial; }
+     Check read(uint32_t address, uint32_t mask, uint32_t &value) override;
+     void write(uint32_t address, uint32_t data, uint32_t mask) override;
+     void measured_mismatch(uint32_t address, uint32_t ours, uint32_t mame) override;
+diff --git a/src/runtime/model2a_video.cpp b/src/runtime/model2a_video.cpp
+index c8202d9..a6335eb 100644
+--- a/src/runtime/model2a_video.cpp
++++ b/src/runtime/model2a_video.cpp
+@@ -127,6 +127,7 @@ void Model2AVideo::write(uint32_t a, uint32_t data, uint32_t mask) {
+     const uint32_t d = data & mask;
+     const Mapping m = mapping(a);
+     if (m.kind == Kind::Texture0 || m.kind == Kind::Texture1) {
++        if (guard_) guard_();
+         // Handler takes no mask. A narrow write replaces the entire packed
+         // half; unwritten CPU lanes arrive as zero, including upper-only writes.
+         const uint32_t word = m.offset / 4;
+@@ -146,8 +147,10 @@ void Model2AVideo::write(uint32_t a, uint32_t data, uint32_t mask) {
+     } else if (a == 0x0098000c) {
+         video_control_ = (video_control_ & ~mask) | d;
+     } else if (control_address(a) == 0x01040000) {
++        if (guard_) guard_();
+         if (mask & 0xffff) video_.xhout_w(uint16_t(d));
+     } else if (control_address(a) == 0x01060000) {
++        if (guard_) guard_();
+         if (mask & 0xffff) video_.xvout_w(uint16_t(d));
+     } else if (a == 0x0181c000) {
+         zclip_ = uint8_t(d);
+@@ -178,7 +181,17 @@ void Model2AVideo::bind_geometry(std::function<uint32_t()> count, std::function<
+ }
+ void Model2AVideo::screen_update(const std::vector<GeoPoly> &polygons, int windows) {
+     if (render_test_) throw Fatal("Model2A framebuffer test-mode presentation is not implemented");
+-    video_.screen_update(polygons, windows, memory());
++    VideoMem shown = memory();
++    if (guard_) {
++        guard_();
++        drawn_palette_ = palette_;
++        drawn_translation_ = translation_;
++        drawn_luma_ = luma_;
++        shown.palram = drawn_palette_.data();
++        shown.colorxlat = drawn_translation_.data();
++        shown.lumaram = drawn_luma_.data();
++    }
++    video_.screen_update(polygons, windows, shown);
+ }
+ void Model2AVideo::measured_mismatch(uint32_t, uint32_t, uint32_t) {
+     throw Divergence("Strict Model2A video unexpectedly received a measured mismatch");
+diff --git a/src/runtime/model2a_video.h b/src/runtime/model2a_video.h
+index f801fe4..e60f7ff 100644
+--- a/src/runtime/model2a_video.h
++++ b/src/runtime/model2a_video.h
+@@ -19,6 +19,10 @@ public:
+         std::function<uint32_t()> polygon_count; // raster poly_list_index, not a ready substitute
+         std::function<void(uint32_t)> zclip_write;
+     };
++    // The picture may be drawn by another thread while the game goes on: wait
++    // is called before anything that thread reads directly is changed, and the
++    // small memories are handed to it as copies.
++    void set_picture_guard(std::function<void()> wait) { guard_ = std::move(wait); }
+     explicit Model2AVideo(Hooks hooks);
+     Model2AVideo(const Model2AVideo &) = delete;
+     Model2AVideo &operator=(const Model2AVideo &) = delete;
+@@ -46,6 +50,7 @@ public:
+     void screen_update(const std::vector<GeoPoly> &polygons, int windows);
+ 
+     bool claims(uint32_t address) const override;
++    Needs needs(uint32_t) const override { return Needs::Still; }
+     uint16_t flags(uint32_t address) const override;
+     Check read(uint32_t address, uint32_t mask, uint32_t &value) override;
+     void write(uint32_t address, uint32_t data, uint32_t mask) override;
+@@ -62,6 +67,8 @@ private:
+     void notify(Kind kind, uint32_t offset, uint32_t mask);
+ 
+     Hooks hooks_;
++    std::function<void()> guard_;
++    std::vector<uint8_t> drawn_palette_, drawn_translation_, drawn_luma_;
+     // Stable storage shared with the renderer, never duplicate shadow RAM.
+     std::vector<uint8_t> tile_, character_, palette_, translation_, luma_, frame_a_, frame_b_;
+     std::vector<uint32_t> texture_[2];
+diff --git a/src/runtime/video.h b/src/runtime/video.h
+index b4b091d..fb916a1 100644
+--- a/src/runtime/video.h
++++ b/src/runtime/video.h
+@@ -92,7 +92,9 @@ public:
+     const uint32_t *gpu_pens() const { return gpu_pens_.data(); }
+     int margin() const { return margin_; }
+     enum class Backdrop { Edges, Sky, Stretch }; // fill_margins' three cases
+-    Backdrop backdrop() const { return !scene() ? Backdrop::Edges : stretch_backdrop_ ? Backdrop::Stretch : Backdrop::Sky; }
++    void force_backdrop(int kind) { forced_backdrop_ = kind; } // -1: chosen from the scene
++    int coverage() const { return coverage_; }
++    Backdrop backdrop() const { return forced_backdrop_ >= 0 ? Backdrop(forced_backdrop_) : !scene() ? Backdrop::Edges : stretch_backdrop_ ? Backdrop::Stretch : Backdrop::Sky; }
+     bool cpu_front() const { return hud_on_; }
+     uint64_t instance() const { return instance_; } // tells a new Video from an old one at the same address
+     bool external_3d() const { return external_3d_; }
+@@ -310,6 +312,7 @@ private:
+     // screens put their 3D in 2-3 windows, Revision A's have none, titles none.
+     bool scene() const { return gpu_windows_ <= 1 && coverage_ >= 15; }
+     bool stretch_backdrop_ = false;
++    int forced_backdrop_ = -1;
+     void fill_margins();
+     bool hud_edges_ = false;
+     bool hud_on_ = false;                      // the rasterizer is moving the HUD overlay polygons

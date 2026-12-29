@@ -1,0 +1,24 @@
+diff --git a/src/app/native/vulkan/vulkan_presenter.cpp b/src/app/native/vulkan/vulkan_presenter.cpp
+index 1b23363..950e0b1 100644
+--- a/src/app/native/vulkan/vulkan_presenter.cpp
++++ b/src/app/native/vulkan/vulkan_presenter.cpp
+@@ -94,7 +94,7 @@ struct VulkanPresenter::Impl {
+         }
+         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pli.setLayoutCount=4;pli.pSetLayouts=layouts.data();
+         check(vkCreatePipelineLayout(device,&pli,nullptr,&pipeline_layout),"presentation pipeline layout");
+-        VkAttachmentDescription attachment{};attachment.format=VK_FORMAT_B8G8R8A8_UNORM;attachment.samples=VK_SAMPLE_COUNT_1_BIT;attachment.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
++        VkAttachmentDescription attachment{};attachment.format=VK_FORMAT_R8G8B8A8_UNORM;attachment.samples=VK_SAMPLE_COUNT_1_BIT;attachment.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+         attachment.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;attachment.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;attachment.initialLayout=attachment.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+         VkAttachmentReference color{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};VkSubpassDescription sub{};sub.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sub.colorAttachmentCount=1;sub.pColorAttachments=&color;
+         VkRenderPassCreateInfo pass_info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};pass_info.attachmentCount=1;pass_info.pAttachments=&attachment;pass_info.subpassCount=1;pass_info.pSubpasses=&sub;
+@@ -121,8 +121,8 @@ struct VulkanPresenter::Impl {
+         if(!size.width||!size.height)return false;
+         uint32_t count=0;check(vkGetPhysicalDeviceSurfaceFormatsKHR(renderer.physical_device(),renderer.surface(),&count,nullptr),"surface format count");std::vector<VkSurfaceFormatKHR> formats(count);
+         check(vkGetPhysicalDeviceSurfaceFormatsKHR(renderer.physical_device(),renderer.surface(),&count,formats.data()),"surface formats");
+-        const auto suitable=std::find_if(formats.begin(),formats.end(),[](const auto &f){return f.format==VK_FORMAT_B8G8R8A8_UNORM&&f.colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;});
+-        if(suitable==formats.end())throw std::runtime_error("Surface requires an unsupported color format (BGRA8 UNORM required)");
++        const auto suitable=std::find_if(formats.begin(),formats.end(),[](const auto &f){return f.format==VK_FORMAT_R8G8B8A8_UNORM&&f.colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;});
++        if(suitable==formats.end())throw std::runtime_error("Surface requires an unsupported color format (RGBA8 UNORM required)");
+         constexpr VkImageUsageFlags required_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         if((caps.supportedUsageFlags&required_usage)!=required_usage)throw std::runtime_error("Surface requires color attachment and native blit destination support");
+         if(swapchain){renderer.drain();check(vkDeviceWaitIdle(device),"swapchain resize idle");++stats.resize_idle_waits;destroy_swapchain();}
